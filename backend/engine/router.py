@@ -26,6 +26,22 @@ from backend.tools.browser_tool import (
     BrowserScrapeUrlTool,
     BrowserGetHistoryTool,
     BrowserGetVisitsTool,
+    # Downloads
+    BrowserGetDownloadsTool,
+    BrowserCancelDownloadTool,
+    BrowserEraseDownloadTool,
+    BrowserOpenDownloadTool,
+    BrowserShowDownloadTool,
+    # Bookmarks
+    BrowserGetBookmarksTool,
+    BrowserCreateBookmarkTool,
+    BrowserDeleteBookmarkTool,
+    BrowserDeleteBookmarkFolderTool,
+    BrowserMoveBookmarkTool,
+    # Settings & Print
+    BrowserOpenSettingsTool,
+    BrowserPrintPageTool,
+    # Write / navigation
     BrowserNavigateTool,
     BrowserOpenTabTool,
     BrowserCloseTabTool,
@@ -77,9 +93,27 @@ class ToolRouter:
             BrowserGetCookiesTool(),
             BrowserScrapeUrlTool(),
 
-            # History tools — use Chrome history API, no content script needed
+            # History tools — Chrome history API, no content script needed
             BrowserGetHistoryTool(),
             BrowserGetVisitsTool(),
+
+            # Downloads tools — chrome.downloads API
+            BrowserGetDownloadsTool(),
+            BrowserCancelDownloadTool(),
+            BrowserEraseDownloadTool(),
+            BrowserOpenDownloadTool(),
+            BrowserShowDownloadTool(),
+
+            # Bookmarks tools — chrome.bookmarks API
+            BrowserGetBookmarksTool(),
+            BrowserCreateBookmarkTool(),
+            BrowserDeleteBookmarkTool(),
+            BrowserDeleteBookmarkFolderTool(),
+            BrowserMoveBookmarkTool(),
+
+            # Settings navigation & Print
+            BrowserOpenSettingsTool(),
+            BrowserPrintPageTool(),
 
             BrowserNavigateTool(),
             BrowserOpenTabTool(),

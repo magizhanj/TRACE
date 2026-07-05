@@ -274,6 +274,296 @@ class BrowserGetVisitsTool(BaseTool):
         )()
 
 
+
+# ── Downloads tools ───────────────────────────────────────────────────────────
+
+class BrowserGetDownloadsTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_get_downloads",
+        description=(
+            "Search Chrome's download history. "
+            "Returns id, filename, url, state (complete/in_progress/interrupted), "
+            "file size, start/end times, MIME type, and whether the file still exists. "
+            "Uses chrome.downloads API — works without a content script."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keyword to filter by filename or URL. Optional.",
+                },
+                "state": {
+                    "type": "string",
+                    "enum": ["in_progress", "interrupted", "complete"],
+                    "description": "Filter by download state. Optional.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of results. Default: all.",
+                },
+            },
+        },
+        risk_level="low",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        payload: dict = {}
+        if params.get("query"):    payload["query"]    = params["query"]
+        if params.get("state"):    payload["state"]    = params["state"]
+        if params.get("limit"):    payload["limit"]    = params["limit"]
+        return await _channel_request("get_downloads", payload, timeout=10.0)()
+
+
+class BrowserCancelDownloadTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_cancel_download",
+        description="Cancel an in-progress Chrome download by its numeric download ID.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Download ID from browser_get_downloads."}
+            },
+            "required": ["id"],
+        },
+        risk_level="medium",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request("cancel_download", {"id": params["id"]}, timeout=8.0)()
+
+
+class BrowserEraseDownloadTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_erase_download",
+        description=(
+            "Remove a download record from Chrome's download history. "
+            "Does NOT delete the actual file from disk — only removes the history entry."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Download ID from browser_get_downloads."}
+            },
+            "required": ["id"],
+        },
+        risk_level="medium",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request("erase_download", {"id": params["id"]}, timeout=8.0)()
+
+
+class BrowserOpenDownloadTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_open_download",
+        description="Open a completed downloaded file using the OS default application.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Download ID from browser_get_downloads."}
+            },
+            "required": ["id"],
+        },
+        risk_level="medium",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request("open_download", {"id": params["id"]}, timeout=8.0)()
+
+
+class BrowserShowDownloadTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_show_download",
+        description="Reveal a downloaded file in the OS file manager (Nautilus, Finder, Explorer).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Download ID from browser_get_downloads."}
+            },
+            "required": ["id"],
+        },
+        risk_level="low",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request("show_download", {"id": params["id"]}, timeout=8.0)()
+
+
+# ── Bookmarks tools ───────────────────────────────────────────────────────────
+
+class BrowserGetBookmarksTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_get_bookmarks",
+        description=(
+            "Return Chrome bookmarks. "
+            "If a query is given, searches by keyword and returns a flat list of matches. "
+            "Without a query, returns the entire bookmark tree as a flat list with depth indicators "
+            "and isFolder flags. Each item has: id, parentId, title, url (null for folders), "
+            "dateAdded, depth, isFolder."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search keyword. Leave empty to return the full bookmark tree.",
+                }
+            },
+        },
+        risk_level="low",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request(
+            "get_bookmarks", {"query": params.get("query", "")}, timeout=10.0
+        )()
+
+
+class BrowserCreateBookmarkTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_create_bookmark",
+        description=(
+            "Save the given URL as a Chrome bookmark. "
+            "If parentId is omitted it is saved to 'Other Bookmarks'. "
+            "Returns the newly created bookmark object with its id."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "title":    {"type": "string", "description": "Bookmark title."},
+                "url":      {"type": "string", "description": "URL to bookmark."},
+                "parentId": {
+                    "type": "string",
+                    "description": "ID of the bookmark folder to save into. Optional.",
+                },
+            },
+            "required": ["title", "url"],
+        },
+        risk_level="medium",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        payload = {"title": params["title"], "url": params["url"]}
+        if params.get("parentId"):
+            payload["parentId"] = params["parentId"]
+        return await _channel_request("create_bookmark", payload, timeout=8.0)()
+
+
+class BrowserDeleteBookmarkTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_delete_bookmark",
+        description="Remove a single Chrome bookmark by its ID.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Bookmark ID from browser_get_bookmarks."}
+            },
+            "required": ["id"],
+        },
+        risk_level="medium",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request("delete_bookmark", {"id": params["id"]}, timeout=8.0)()
+
+
+class BrowserDeleteBookmarkFolderTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_delete_bookmark_folder",
+        description=(
+            "Remove a Chrome bookmark folder and ALL of its contents recursively. "
+            "Use with caution — this is irreversible."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Folder ID from browser_get_bookmarks."}
+            },
+            "required": ["id"],
+        },
+        risk_level="high",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request(
+            "delete_bookmark_folder", {"id": params["id"]}, timeout=8.0
+        )()
+
+
+class BrowserMoveBookmarkTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_move_bookmark",
+        description="Move a bookmark or folder to a different parent folder, or reorder it.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "id":       {"type": "string",  "description": "Bookmark/folder ID to move."},
+                "parentId": {"type": "string",  "description": "Destination folder ID. Optional."},
+                "index":    {"type": "integer", "description": "Position within the folder. Optional."},
+            },
+            "required": ["id"],
+        },
+        risk_level="medium",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        payload: dict = {"id": params["id"]}
+        if params.get("parentId"): payload["parentId"] = params["parentId"]
+        if params.get("index") is not None: payload["index"] = params["index"]
+        return await _channel_request("move_bookmark", payload, timeout=8.0)()
+
+
+# ── Settings & Print tools ────────────────────────────────────────────────────
+
+class BrowserOpenSettingsTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_open_settings",
+        description=(
+            "Navigate the active tab to a Chrome settings page. "
+            "Optionally specify a sub-page. "
+            "Valid sub-pages: privacy, security, passwords, appearance, languages, "
+            "downloads, printing, accessibility, reset, system. "
+            "Leave page empty to open the top-level settings."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "page": {
+                    "type": "string",
+                    "description": (
+                        "Settings sub-page name. Optional. "
+                        "e.g. 'privacy', 'passwords', 'downloads'."
+                    ),
+                }
+            },
+        },
+        risk_level="low",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request(
+            "open_settings", {"page": params.get("page", "")}, timeout=8.0
+        )()
+
+
+class BrowserPrintPageTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_print_page",
+        description=(
+            "Trigger the browser's print dialog (Ctrl+P) for the currently active tab. "
+            "Only works on http:// and https:// pages — Chrome blocks window.print() "
+            "on chrome:// internal pages. "
+            "The user still controls the actual printing (printer, page range, etc.)."
+        ),
+        input_schema=_no_props(),
+        risk_level="low",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request("print_page", {}, timeout=8.0)()
+
+
 # ── Write tools ───────────────────────────────────────────────────────────────
 
 

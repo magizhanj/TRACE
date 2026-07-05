@@ -320,6 +320,137 @@ async function dispatchBrowserAction(action, params) {
       }));
     }
 
+    // ── Downloads tools — chrome.downloads API ────────────────────────────────
+    case "get_downloads": {
+      // Search download history.
+      // params: { query?: string, state?: "in_progress"|"interrupted"|"complete",
+      //           limit?: int, orderBy?: string[] }
+      const query = {};
+      if (params.query)   query.query    = [params.query];
+      if (params.state)   query.state    = params.state;
+      if (params.limit)   query.limit    = params.limit;
+      if (params.order_by) query.orderBy = params.order_by;  // e.g. ["-startTime"]
+      const items = await chrome.downloads.search(query);
+      return items.map((d) => ({
+        id:           d.id,
+        filename:     d.filename,
+        url:          d.url,
+        finalUrl:     d.finalUrl,
+        state:        d.state,
+        paused:       d.paused,
+        error:        d.error ?? null,
+        bytesReceived: d.bytesReceived,
+        totalBytes:   d.totalBytes,
+        fileSize:     d.fileSize,
+        startTime:    d.startTime,
+        endTime:      d.endTime ?? null,
+        exists:       d.exists,
+        danger:       d.danger,
+        mime:         d.mime,
+      }));
+    }
+    case "cancel_download": {
+      // params: { id: int }
+      await chrome.downloads.cancel(params.id);
+      return { ok: true, id: params.id };
+    }
+    case "erase_download": {
+      // Remove a download from history (does NOT delete the file).
+      // params: { id: int }
+      const erased = await chrome.downloads.erase({ id: params.id });
+      return { ok: true, erased };
+    }
+    case "open_download": {
+      // Open the downloaded file with its default app.
+      // params: { id: int }
+      await chrome.downloads.open(params.id);
+      return { ok: true, id: params.id };
+    }
+    case "show_download": {
+      // Reveal the downloaded file in the OS file manager.
+      // params: { id: int }
+      await chrome.downloads.show(params.id);
+      return { ok: true, id: params.id };
+    }
+
+    // ── Bookmarks tools — chrome.bookmarks API ────────────────────────────────
+    case "get_bookmarks": {
+      // Search bookmarks by keyword; returns flat list of matches.
+      // params: { query?: string }   (empty = all bookmarks via getTree)
+      if (params.query) {
+        const results = await chrome.bookmarks.search(params.query);
+        return results.map((b) => ({
+          id: b.id, parentId: b.parentId, title: b.title,
+          url: b.url ?? null, dateAdded: b.dateAdded,
+        }));
+      }
+      // No query — return the full tree (folders + items).
+      const [tree] = await chrome.bookmarks.getTree();
+      function flatten(node, depth = 0) {
+        const out = [{
+          id: node.id, parentId: node.parentId ?? null,
+          title: node.title, url: node.url ?? null,
+          dateAdded: node.dateAdded ?? null, depth,
+          isFolder: !node.url,
+        }];
+        for (const child of node.children ?? []) {
+          out.push(...flatten(child, depth + 1));
+        }
+        return out;
+      }
+      return flatten(tree);
+    }
+    case "create_bookmark": {
+      // params: { title: string, url: string, parentId?: string }
+      const created = await chrome.bookmarks.create({
+        title:    params.title,
+        url:      params.url,
+        parentId: params.parentId,   // omit → adds to "Other Bookmarks"
+      });
+      return { ok: true, bookmark: created };
+    }
+    case "delete_bookmark": {
+      // params: { id: string }
+      await chrome.bookmarks.remove(params.id);
+      return { ok: true, id: params.id };
+    }
+    case "delete_bookmark_folder": {
+      // Removes a folder and all its contents.
+      // params: { id: string }
+      await chrome.bookmarks.removeTree(params.id);
+      return { ok: true, id: params.id };
+    }
+    case "move_bookmark": {
+      // params: { id: string, parentId?: string, index?: int }
+      const moved = await chrome.bookmarks.move(params.id, {
+        parentId: params.parentId,
+        index:    params.index,
+      });
+      return { ok: true, bookmark: moved };
+    }
+
+    // ── Settings navigation — navigate to chrome://settings sub-pages ─────────
+    case "open_settings": {
+      // params: { page?: string }
+      // page can be: "" | "privacy" | "security" | "passwords" | "appearance"
+      //              | "languages" | "downloads" | "printing" | "accessibility"
+      //              | "reset" | "system"
+      const sub = params.page ? `/${params.page}` : "";
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tab) {
+        await chrome.tabs.update(tab.id, { url: `chrome://settings${sub}` });
+        return { ok: true, navigated_to: `chrome://settings${sub}` };
+      }
+      return { ok: false, error: "No active tab to navigate." };
+    }
+
+    // ── Print — triggers the browser print dialog on the active https:// tab ──
+    case "print_page": {
+      // Sends window.print() into the active tab via the bridge content script.
+      // NOTE: fails on chrome:// pages (no content script injection allowed).
+      return sendToBridge("PRINT_PAGE", {});
+    }
+
     default:
       throw new Error(`Unknown action: ${action}`);
   }

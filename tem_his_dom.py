@@ -260,22 +260,25 @@ async def console_menu():
 
         # ── Main menu ────────────────────────────────────────────────────────
         print()
-        print("  ┌─────────────────────────────────────────────────────────────┐")
-        print("  │  Browser Action Menu                                        │")
-        print("  ├──────────────────────────────┬──────────────────────────────┤")
-        print("  │  STATE / READ (Chrome API)   │  CONTENT SCRIPT (https only) │")
-        print("  │  1. Get active tab           │  4. Get page DOM             │")
-        print("  │  2. Get page title           │  5. Get highlighted text     │")
-        print("  │  3. List all open tabs       │  6. Get page metadata        │")
-        print("  ├──────────────────────────────┤                              │")
-        print("  │  COOKIES & HISTORY           │  WRITE / NAVIGATE            │")
-        print("  │  11. Get cookies             │  8.  Navigate active tab     │")
-        print("  │  13. Get browsing history    │  9.  Open new tab            │")
-        print("  │  14. Visit log for a URL     │  10. Close tab by ID         │")
-        print("  ├──────────────────────────────┤                              │")
-        print("  │  SCRAPE                      │  ADVANCED                    │")
-        print("  │  7.  Scrape URL in BG tab    │  12. Scrape & format DOM     │")
-        print("  └──────────────────────────────┴──────────────────────────────┘")
+        print("  ┌───────────────────────────────────────────────────────────────┐")
+        print("  │  Browser Action Menu                                          │")
+        print("  ├────────────────────────────────┬──────────────────────────────┤")
+        print("  │  STATE / READ (Chrome API)     │  CONTENT SCRIPT (https only) │")
+        print("  │  1. Get active tab             │  4. Get page DOM             │")
+        print("  │  2. Get page title             │  5. Get highlighted text     │")
+        print("  │  3. List all open tabs         │  6. Get page metadata        │")
+        print("  ├────────────────────────────────┤                              │")
+        print("  │  HISTORY & DATA                │  WRITE / NAVIGATE            │")
+        print("  │  11. Get cookies               │  8.  Navigate active tab     │")
+        print("  │  13. Get browsing history      │  9.  Open new tab            │")
+        print("  │  14. Visit log for a URL       │  10. Close tab by ID         │")
+        print("  │  15. Search downloads          │  18. Open settings           │")
+        print("  │  16. Search bookmarks          │  19. Print page (Ctrl+P)     │")
+        print("  │  17. Bookmark current page     │                              │")
+        print("  ├────────────────────────────────┤  ADVANCED                    │")
+        print("  │  SCRAPE                        │  12. Scrape & format DOM     │")
+        print("  │  7.  Scrape URL in BG tab      │                              │")
+        print("  └────────────────────────────────┴──────────────────────────────┘")
         print("   0. Exit")
 
         choice = (await asyncio.to_thread(input, "\n  Choice: ")).strip()
@@ -357,6 +360,32 @@ async def console_menu():
 
         elif choice == "14":
             await do_history_visits()
+
+        elif choice == "15":
+            query = (await asyncio.to_thread(input, "   Search downloads (blank = all): ")).strip()
+            params = {"query": query} if query else {}
+            _show("Downloads", await send_command("get_downloads", params))
+
+        elif choice == "16":
+            query = (await asyncio.to_thread(input, "   Search bookmarks (blank = full tree): ")).strip()
+            params = {"query": query} if query else {}
+            _show("Bookmarks", await send_command("get_bookmarks", params))
+
+        elif choice == "17":
+            url = await _get_active_url()
+            if not url:
+                print("❌  Could not get active tab URL.")
+                continue
+            title = (await asyncio.to_thread(input, f"   Title for bookmark '{url}': ")).strip()
+            _show("Create Bookmark", await send_command("create_bookmark", {"url": url, "title": title}))
+
+        elif choice == "18":
+            page = (await asyncio.to_thread(input, "   Settings page (e.g. privacy, downloads, blank for main): ")).strip()
+            params = {"page": page} if page else {}
+            _show("Open Settings", await send_command("open_settings", params))
+
+        elif choice == "19":
+            _show("Print Page", await send_command("print_page"))
 
         else:
             print("  ❌  Unknown option.")

@@ -98,6 +98,13 @@
         break;
       }
 
+      // ── Write: trigger print dialog for the active page ─────────────────
+      case "PRINT_PAGE": {
+        window.print();
+        sendResponse({ ok: true });
+        break;
+      }
+
       default:
         // Not our message — let other listeners handle it
         return false;
