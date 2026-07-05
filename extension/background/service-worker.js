@@ -266,11 +266,11 @@ async function dispatchBrowserAction(action, params) {
     // ── Write tools ──
     case "navigate": {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      await chrome.tabs.update(tab.id, { url: params.url });
+      await chrome.tabs.update(tab.id, { url: _sanitizeUrl(params.url) });
       return { ok: true, tab_id: tab.id };
     }
     case "open_tab": {
-      const tab = await chrome.tabs.create({ url: params.url, active: params.active ?? true });
+      const tab = await chrome.tabs.create({ url: _sanitizeUrl(params.url), active: params.active ?? true });
       return { ok: true, tab_id: tab.id };
     }
     case "close_tab": {
@@ -288,9 +288,54 @@ async function dispatchBrowserAction(action, params) {
       return result;
     }
 
+    // ── History tools — use chrome.history API (no content script needed) ──
+    case "get_history": {
+      // chrome.history.search returns items visited in the last N days.
+      // params: { query?: string, maxResults?: int, startTime_days?: int }
+      const daysBack = params.startTime_days ?? 7;
+      const startTime = Date.now() - daysBack * 24 * 60 * 60 * 1000;
+      const items = await chrome.history.search({
+        text: params.query ?? "",          // "" means all history
+        maxResults: params.maxResults ?? 50,
+        startTime,
+      });
+      return items.map((h) => ({
+        id:            h.id,
+        url:           h.url,
+        title:         h.title,
+        lastVisitTime: h.lastVisitTime,
+        visitCount:    h.visitCount,
+        typedCount:    h.typedCount,
+      }));
+    }
+    case "get_history_visits": {
+      // chrome.history.getVisits returns every individual visit for one URL.
+      // params: { url: string }
+      const visits = await chrome.history.getVisits({ url: params.url });
+      return visits.map((v) => ({
+        visitId:          v.visitId,
+        visitTime:        v.visitTime,
+        referringVisitId: v.referringVisitId,
+        transition:       v.transition,
+      }));
+    }
+
     default:
       throw new Error(`Unknown action: ${action}`);
   }
+}
+
+/**
+ * Sanitize a URL before passing to chrome.tabs APIs.
+ * Bare domains like "google.com" must become "https://google.com" or
+ * chrome will interpret them as relative extension-package paths.
+ */
+function _sanitizeUrl(url) {
+  if (!url) return url;
+  if (/^https?:\/\//i.test(url) || /^chrome/i.test(url) || /^file:/i.test(url)) {
+    return url;
+  }
+  return "https://" + url;
 }
 
 /** Inject a message into the active tab's bridge.js content script. */

@@ -24,6 +24,8 @@ from backend.tools.browser_tool import (
     BrowserGetSelectionTool,
     BrowserGetCookiesTool,
     BrowserScrapeUrlTool,
+    BrowserGetHistoryTool,
+    BrowserGetVisitsTool,
     BrowserNavigateTool,
     BrowserOpenTabTool,
     BrowserCloseTabTool,
@@ -74,6 +76,11 @@ class ToolRouter:
             BrowserGetSelectionTool(),
             BrowserGetCookiesTool(),
             BrowserScrapeUrlTool(),
+
+            # History tools — use Chrome history API, no content script needed
+            BrowserGetHistoryTool(),
+            BrowserGetVisitsTool(),
+
             BrowserNavigateTool(),
             BrowserOpenTabTool(),
             BrowserCloseTabTool(),

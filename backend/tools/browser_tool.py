@@ -193,7 +193,89 @@ class BrowserScrapeUrlTool(BaseTool):
         )()
 
 
+
+# ── History tools ─────────────────────────────────────────────────────────────
+
+class BrowserGetHistoryTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_get_history",
+        description=(
+            "Return the user's Chrome browsing history. "
+            "Uses Chrome's native history API — works even on chrome:// pages "
+            "where DOM tools cannot be used. "
+            "Results are sorted by most recently visited. "
+            "Each item includes url, title, lastVisitTime (ms epoch), visitCount, and typedCount."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Optional search keyword to filter history. "
+                        "Empty string (default) returns all history."
+                    ),
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum number of history items to return. Default 50.",
+                },
+                "start_time_days": {
+                    "type": "integer",
+                    "description": (
+                        "How many days back to search. Default 7. "
+                        "Use 30 for a month, 365 for a year."
+                    ),
+                },
+            },
+        },
+        risk_level="low",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request(
+            "get_history",
+            {
+                "query": params.get("query", ""),
+                "maxResults": params.get("max_results", 50),
+                "startTime_days": params.get("start_time_days", 7),
+            },
+            timeout=10.0,
+        )()
+
+
+class BrowserGetVisitsTool(BaseTool):
+    schema = ToolSchema(
+        name="browser_get_history_visits",
+        description=(
+            "Return every individual visit record for a specific URL from Chrome history. "
+            "Each record includes visitTime (ms epoch), visitId, referringVisitId, and "
+            "the transition type (e.g. 'link', 'typed', 'reload'). "
+            "Useful for understanding how often and how a user navigated to a particular page."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "The full URL to look up visit history for.",
+                }
+            },
+            "required": ["url"],
+        },
+        risk_level="low",
+    )
+
+    async def execute(self, params: dict) -> Any:
+        return await _channel_request(
+            "get_history_visits",
+            {"url": params["url"]},
+            timeout=10.0,
+        )()
+
+
 # ── Write tools ───────────────────────────────────────────────────────────────
+
 
 class BrowserNavigateTool(BaseTool):
     schema = ToolSchema(
