@@ -54,8 +54,6 @@ async def list_models() -> dict:
     When USE_LLM=true: proxies the actual model list from LM Studio/Ollama so Big-AGI
     shows the user's real local models. All chat requests still go through the TRACE
     agent wrapper which injects full tool-calling support.
-
-    When USE_LLM=false: returns the configured Gemini model.
     """
     import httpx as _httpx
 
@@ -101,14 +99,7 @@ async def list_models() -> dict:
             "created": now,
             "owned_by": "friday-local",
         }]}
-    else:
-        # Gemini mode
-        return {"object": "list", "data": [{
-            "id": settings.gemini_model,
-            "object": "model",
-            "created": now,
-            "owned_by": "friday-gemini",
-        }]}
+
 
 
 # ── /v1/chat/completions ──────────────────────────────────────────────────────
@@ -215,7 +206,7 @@ async def _stream_generator(
         model_name = request.model or "colab-brain"
         stream = bridge.run_turn(message, history, tool_router)
     else:
-        model_name = request.model or (settings.ollama_model if settings.use_llm else settings.gemini_model)
+        model_name = request.model or settings.ollama_model
         stream = agent_stream(message, history, tool_router, request.model)
 
     # Opening chunk (role announcement)

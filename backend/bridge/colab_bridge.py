@@ -5,7 +5,7 @@ HOW IT WORKS
 ============
 1. The Colab notebook opens a WebSocket to ws://localhost:8000/ws/colab
 2. This server sends the full tool schema list to Colab ("tool_schemas" msg)
-3. Colab runs the Gemini thinking loop and sends "tool_call" messages here
+3. Colab runs the LLM thinking loop and sends "tool_call" messages here
 4. We dispatch those calls through the local ToolRouter and send back "tool_result"
 5. Colab streams text chunks back; we forward them as SSE to the browser
 
@@ -18,13 +18,13 @@ Local → Colab
 
 Colab → Local
   {"type": "tool_call",   "id": str,
-   "name": str, "args": dict}                       — Gemini wants a tool
+   "name": str, "args": dict}                       — LLM wants a tool
   {"type": "tool_result_ack"}                       — (unused, for future use)
   {"type": "text_chunk",  "id": str,
    "content": str}                                  — streaming text
   {"type": "done",        "id": str}                — turn complete
   {"type": "error",       "id": str,
-   "content": str}                                  — Gemini error
+   "content": str}                                  — LLM error
 
 TO REMOVE THIS FEATURE
 =======================
@@ -93,6 +93,18 @@ class ColabBridge:
                 if event["type"] == "tool_call":
                     name = event["name"]
                     args = event.get("args", {})
+
+                    # Defensive coercion: Qwen's chat template sometimes
+                    # serialises `arguments` as a JSON string rather than a
+                    # dict. If that string reaches tool_router.dispatch() the
+                    # tool crashes with "'str' object has no attribute 'get'".
+                    if isinstance(args, str):
+                        try:
+                            parsed = json.loads(args)
+                            args = parsed if isinstance(parsed, dict) else {}
+                        except Exception:
+                            args = {}
+
                     yield {"type": "tool_call", "name": name, "args": args}
 
                     try:

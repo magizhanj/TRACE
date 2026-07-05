@@ -95,6 +95,12 @@ class BrowserChannelManager:
         self._ws = ws
         logger.info("🔌 Browser channel connected.")
 
+        # Start a keepalive ping loop alongside the receive loop.
+        # Chrome MV3 service workers are killed after ~30 s of inactivity;
+        # a server-side ping every 20 s prevents the TCP socket from going idle
+        # and stops Chrome from terminating the service worker.
+        ping_task = asyncio.create_task(self._ping_loop())
+
         try:
             await self._receive_loop()
         except WebSocketDisconnect:
@@ -102,6 +108,7 @@ class BrowserChannelManager:
         except Exception as exc:
             logger.exception("Browser channel error: %s", exc)
         finally:
+            ping_task.cancel()
             self._ws = None
             # Reject all pending futures so tool calls fail fast
             for future in self._pending.values():
@@ -118,6 +125,11 @@ class BrowserChannelManager:
         while True:
             data = await self._ws.receive_json()
             req_id: str = data.get("id", "")
+
+            # Silently discard pong replies from the extension keepalive
+            if data.get("type") == "pong":
+                continue
+
             future = self._pending.get(req_id)
 
             if future is None or future.done():
@@ -130,6 +142,22 @@ class BrowserChannelManager:
                 future.set_exception(RuntimeError(data["error"]))
             else:
                 future.set_result(data.get("result"))
+
+    async def _ping_loop(self) -> None:
+        """Send a JSON ping every 20 seconds to prevent Chrome from suspending
+        the service worker due to WebSocket inactivity."""
+        PING_INTERVAL = 20  # seconds — well under Chrome's ~30 s idle threshold
+        try:
+            while True:
+                await asyncio.sleep(PING_INTERVAL)
+                if self._ws is not None:
+                    try:
+                        await self._ws.send_json({"type": "ping"})
+                    except Exception:
+                        # Socket is already dead; receive_loop will handle cleanup
+                        break
+        except asyncio.CancelledError:
+            pass  # Normal shutdown path — receive_loop cancelled us
 
 
 # ── Module-level singleton ────────────────────────────────────────────────────

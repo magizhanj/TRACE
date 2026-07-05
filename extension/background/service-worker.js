@@ -201,6 +201,13 @@ function connectBrowserChannel() {
       console.warn("[Friday] Received non-JSON WS message.");
       return;
     }
+
+    // Keepalive ping from server
+    if (msg.type === "ping") {
+      ws.send(JSON.stringify({ type: "pong" }));
+      return;
+    }
+
     const { id, action, params = {} } = msg;
     try {
       const result = await dispatchBrowserAction(action, params);

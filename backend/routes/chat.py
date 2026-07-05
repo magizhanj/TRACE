@@ -107,6 +107,6 @@ async def chat_status(request: Request) -> dict:
         "browser_connected": channel.is_connected,
         "colab_connected": colab_connected,       # ← COLAB BRIDGE
         "colab_mode": settings.colab_mode,        # ← COLAB BRIDGE
-        "model": settings.gemini_model,
+        "model": settings.ollama_model,
         "script_execution_allowed": settings.allow_script_execution,
     }

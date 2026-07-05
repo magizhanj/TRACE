@@ -31,11 +31,46 @@ from backend.engine.router import ToolRouter
 
 logger = logging.getLogger(__name__)
 
+MAX_TOOL_RESULT_CHARS = 8000
+
+ACTION_TOOLS = {
+    # Tab / navigation
+    "browser_open_tab",
+    "browser_close_tab",
+    "browser_navigate",
+    # DOM interaction
+    "browser_click",
+    "browser_fill_input",
+    "browser_execute_script",
+    # Misc browser actions
+    "browser_open_settings",
+    "browser_print_page",
+    # Download actions
+    "browser_cancel_download",
+    "browser_erase_download",
+    "browser_open_download",
+    "browser_show_download",
+    # Bookmark write actions
+    "browser_create_bookmark",
+    "browser_delete_bookmark",
+    "browser_delete_bookmark_folder",
+    "browser_move_bookmark",
+    # Task / memory writes
+    "create_task",
+    "update_task",
+    "delete_task",
+    "log_event",
+    # Terminal writes
+    "create_terminal",
+    "write_terminal",
+    "kill_terminal",
+}
+
 
 # ── Schema helpers ────────────────────────────────────────────────────────────
 
-def _clean_schema(schema: dict, for_gemini: bool = False) -> dict:
-    """Strip unsupported keys; optionally uppercase type values for Gemini."""
+def _clean_schema(schema: dict) -> dict:
+    """Strip unsupported keys."""
     if not isinstance(schema, dict):
         return schema
     allowed = {"type", "format", "description", "enum", "properties", "required", "items"}
@@ -43,37 +78,22 @@ def _clean_schema(schema: dict, for_gemini: bool = False) -> dict:
     for k, v in schema.items():
         if k not in allowed:
             continue
-        if k == "type" and isinstance(v, str):
-            cleaned[k] = v.upper() if for_gemini else v
-        elif k == "properties":
-            cleaned[k] = {pk: _clean_schema(pv, for_gemini) for pk, pv in v.items()}
+        if k == "properties":
+            cleaned[k] = {pk: _clean_schema(pv) for pk, pv in v.items()}
         elif k == "items":
-            cleaned[k] = _clean_schema(v, for_gemini)
+            cleaned[k] = _clean_schema(v)
         else:
             cleaned[k] = v
     return cleaned
-
-
-def _to_gemini_tool(tool_dict: dict) -> dict:
-    raw = tool_dict.get("input_schema", {})
-    if raw.get("type") in ("object", "OBJECT"):
-        params = _clean_schema(raw, for_gemini=True)
-    else:
-        params = _clean_schema({"type": "OBJECT", "properties": raw}, for_gemini=True)
-    return {
-        "name": tool_dict["name"],
-        "description": tool_dict["description"],
-        "parameters": params,
-    }
 
 
 def _to_openai_tool(tool_dict: dict) -> dict:
     """Convert Friday's ToolSchema to full OpenAI function-calling format."""
     raw = tool_dict.get("input_schema", {})
     if raw.get("type") in ("object", "OBJECT"):
-        params = _clean_schema(raw, for_gemini=False)
+        params = _clean_schema(raw)
     else:
-        params = _clean_schema({"type": "object", "properties": raw}, for_gemini=False)
+        params = _clean_schema({"type": "object", "properties": raw})
     return {
         "type": "function",
         "function": {
@@ -105,9 +125,9 @@ def _to_slim_openai_tool(tool_dict: dict) -> dict:
 
     raw = tool_dict.get("input_schema", {})
     if raw.get("type") in ("object", "OBJECT"):
-        params = _strip_descriptions(_clean_schema(raw, for_gemini=False))
+        params = _strip_descriptions(_clean_schema(raw))
     else:
-        params = _strip_descriptions(_clean_schema({"type": "object", "properties": raw}, for_gemini=False))
+        params = _strip_descriptions(_clean_schema({"type": "object", "properties": raw}))
 
     # Keep only the first sentence of the tool description to save tokens
     full_desc = tool_dict.get("description", "")
@@ -190,6 +210,7 @@ async def _ollama_stream(
 
             if msg.tool_calls:
                 # Execute each tool call
+                action_break = False
                 for tc in msg.tool_calls:
                     name = tc.function.name
                     try:
@@ -201,10 +222,26 @@ async def _ollama_stream(
 
                     try:
                         result = await tool_router.dispatch(name, args)
-                        result_str = json.dumps(result) if not isinstance(result, str) else result
                     except Exception as exc:
-                        result_str = f"Tool error: {exc}"
+                        result = f"Tool error: {exc}"
                         logger.warning("[Agent/Ollama] Tool %r failed: %s", name, exc)
+
+                    # ── Truncate heavy tool results ──
+                    raw_result = result if isinstance(result, (dict, list)) else {"result": result}
+                    result_str = json.dumps(raw_result, ensure_ascii=False)
+
+                    if len(result_str) > MAX_TOOL_RESULT_CHARS:
+                        if isinstance(raw_result, list) and len(raw_result) > 1:
+                            trimmed = list(raw_result)
+                            while len(json.dumps(trimmed, ensure_ascii=False)) > MAX_TOOL_RESULT_CHARS and len(trimmed) > 1:
+                                trimmed.pop()
+                            omitted = len(raw_result) - len(trimmed)
+                            trimmed.append({"_note": f"... and {omitted} more items omitted"})
+                            result_str = json.dumps(trimmed, ensure_ascii=False)
+                            logger.warning("[Agent/Ollama] Tool result from '%s' trimmed to %d/%d items", name, len(trimmed) - 1, len(raw_result))
+                        else:
+                            result_str = result_str[:MAX_TOOL_RESULT_CHARS] + '… [truncated]"}'
+                            logger.warning("[Agent/Ollama] Tool result from '%s' truncated (%d → %d chars)", name, len(json.dumps(raw_result, ensure_ascii=False)), MAX_TOOL_RESULT_CHARS)
 
                     yield {"type": "tool_result", "name": name, "result": result_str}
 
@@ -213,6 +250,28 @@ async def _ollama_stream(
                         "tool_call_id": tc.id,
                         "content": result_str,
                     })
+
+                    # ── Action tool: synthesize immediately ──
+                    if name in ACTION_TOOLS:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "The action completed successfully. "
+                                "Confirm to the user in one short sentence that it is done."
+                            )
+                        })
+                        synth_resp = await client.chat.completions.create(
+                            model=model,
+                            messages=messages,
+                            tools=None,
+                        )
+                        text = synth_resp.choices[0].message.content or "Done."
+                        yield {"type": "text", "content": text}
+                        action_break = True
+                        break
+                
+                if action_break:
+                    break
             else:
                 # No more tool calls → final text response
                 text = msg.content or ""
@@ -227,98 +286,6 @@ async def _ollama_stream(
     yield {"type": "done"}
 
 
-# ── Gemini agent ──────────────────────────────────────────────────────────────
-
-async def _gemini_stream(
-    message: str,
-    history: list[dict],
-    tool_router: ToolRouter,
-    api_key: str,
-    model: str,
-) -> AsyncGenerator[dict, None]:
-    """Run a full agent turn against Gemini, yielding events."""
-    try:
-        from google import genai
-        from google.genai import types
-    except ImportError:
-        yield {"type": "error", "content": "google-genai is not installed."}
-        yield {"type": "done"}
-        return
-
-    func_declarations = [_to_gemini_tool(t) for t in tool_router.list_tools()]
-    gemini_tools = [{"function_declarations": func_declarations}]
-
-    gemini_history = []
-    for turn in history:
-        role = turn.get("role", "user")
-        content = turn.get("content", "")
-        gemini_history.append(
-            types.Content(role=role, parts=[types.Part(text=content)])
-        )
-
-    client = genai.Client(api_key=api_key)
-    chat = client.aio.chats.create(
-        model=model,
-        config=types.GenerateContentConfig(
-            tools=gemini_tools,
-            temperature=0.7,
-            system_instruction=(
-                "You are Friday, a local-first AI assistant running on the user's Linux machine. "
-                "You have REAL tools available — always use them instead of guessing or saying you can't help.\n\n"
-                "IMPORTANT RULES:\n"
-                "- For ANY web search (products, news, prices, facts): call the `web_search` tool immediately.\n"
-                "- For reading a specific URL: call the `web_fetch` tool.\n"
-                "- For browser tab control: use browser_* tools (only if extension is connected).\n"
-                "- For tasks/reminders: use create_task, get_tasks, etc.\n"
-                "- For terminal commands: use create_terminal, write_terminal, read_terminal.\n"
-                "- For memory: use query_memory or log_event.\n\n"
-                "NEVER say 'I cannot search the internet' — you have the `web_search` tool. Use it.\n"
-                "Always prefer the least invasive tool first (read before write)."
-            ),
-        ),
-        history=gemini_history,
-    )
-
-    try:
-        response = await chat.send_message(message)
-
-        while response.function_calls:
-            tool_responses = []
-            for fc in response.function_calls:
-                name = fc.name
-                args = {k: v for k, v in fc.args.items()}
-
-                yield {"type": "tool_call", "name": name, "args": args}
-
-                try:
-                    result = await tool_router.dispatch(name, args)
-                    result_str = json.dumps(result) if not isinstance(result, str) else result
-                except Exception as exc:
-                    result_str = f"Tool error: {exc}"
-                    logger.warning("[Agent/Gemini] Tool %r failed: %s", name, exc)
-
-                yield {"type": "tool_result", "name": name, "result": result_str}
-
-                tool_responses.append(
-                    types.Part.from_function_response(
-                        name=name,
-                        response={"result": result_str},
-                    )
-                )
-
-            response = await chat.send_message(tool_responses)
-
-        text = response.text or ""
-        if text:
-            yield {"type": "text", "content": text}
-
-    except Exception as exc:
-        logger.exception("[Agent/Gemini] Unhandled error in agent_stream")
-        yield {"type": "error", "content": str(exc)}
-
-    yield {"type": "done"}
-
-
 # ── Public API ────────────────────────────────────────────────────────────────
 
 async def agent_stream(
@@ -328,11 +295,7 @@ async def agent_stream(
     model: str | None = None,
 ) -> AsyncGenerator[dict, None]:
     """
-    Route a single agent turn to either Ollama (local) or Gemini (cloud).
-
-    Routing (checked in order):
-        1. settings.use_llm == True  → Ollama at settings.ollama_base_url
-        2. Otherwise                 → Gemini with settings.gemini_api_key
+    Route a single agent turn to the local LLM server (Ollama, LM Studio).
 
     Args:
         message:     The user's latest message.
@@ -342,26 +305,16 @@ async def agent_stream(
     """
     from backend.config import settings
 
-    if settings.use_llm:
-        chosen_model = model or settings.ollama_model
-        logger.info("[Agent] Routing to local Ollama: %s @ %s", chosen_model, settings.ollama_base_url)
-        async for event in _ollama_stream(
-            message, history, tool_router,
-            base_url=settings.ollama_base_url,
-            model=chosen_model,
-        ):
-            yield event
-    else:
-        api_key = settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
-        if not api_key:
-            yield {"type": "error", "content": "GEMINI_API_KEY is not set."}
-            yield {"type": "done"}
-            return
-        chosen_model = model or settings.gemini_model
-        logger.info("[Agent] Routing to Gemini: %s", chosen_model)
-        async for event in _gemini_stream(
-            message, history, tool_router,
-            api_key=api_key,
-            model=chosen_model,
-        ):
-            yield event
+    if not settings.use_llm:
+        yield {"type": "error", "content": "USE_LLM is disabled but no cloud provider is configured. Please enable local LLM."}
+        yield {"type": "done"}
+        return
+
+    chosen_model = model or settings.ollama_model
+    logger.info("[Agent] Routing to local LLM: %s @ %s", chosen_model, settings.ollama_base_url)
+    async for event in _ollama_stream(
+        message, history, tool_router,
+        base_url=settings.ollama_base_url,
+        model=chosen_model,
+    ):
+        yield event

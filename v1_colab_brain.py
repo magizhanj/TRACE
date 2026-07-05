@@ -11,6 +11,13 @@ import re
 
 import nest_asyncio
 import numpy as np
+import os
+
+# Must be set before torch is imported so the CUDA allocator picks it up.
+# Expandable segments reduce fragmentation OOM when allocation sizes vary
+# across iterations (e.g. web_fetch result vs. short browser tool result).
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 import websockets
 from sentence_transformers import SentenceTransformer
@@ -31,6 +38,48 @@ logging.basicConfig(
 logger = logging.getLogger("colab_brain_local")
 
 MAX_TOOL_ITERATIONS = 6
+
+# Heavy tools (web_fetch, web_search, browser_get_dom) can return 50K-200K
+# chars. Keeping them raw bloats the KV cache on the next generate() call.
+# Browser DATA tools (downloads, bookmarks) can reach 6-10K — keep those.
+MAX_TOOL_RESULT_CHARS = 8000
+
+# Action tools perform a side-effect and return minimal confirmation.
+# After one successful call the model tends to call them again to "verify".
+# We break out immediately after the first call and synthesize a confirmation
+# instead of running the dedup guard which gives a confusing error message.
+ACTION_TOOLS = {
+    # Tab / navigation
+    "browser_open_tab",
+    "browser_close_tab",
+    "browser_navigate",
+    # DOM interaction
+    "browser_click",
+    "browser_fill_input",
+    "browser_execute_script",
+    # Misc browser actions
+    "browser_open_settings",
+    "browser_print_page",
+    # Download actions
+    "browser_cancel_download",
+    "browser_erase_download",
+    "browser_open_download",
+    "browser_show_download",
+    # Bookmark write actions
+    "browser_create_bookmark",
+    "browser_delete_bookmark",
+    "browser_delete_bookmark_folder",
+    "browser_move_bookmark",
+    # Task / memory writes
+    "create_task",
+    "update_task",
+    "delete_task",
+    "log_event",
+    # Terminal writes
+    "create_terminal",
+    "write_terminal",
+    "kill_terminal",
+}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -280,6 +329,26 @@ TOOL_PATTERNS = [
 ]
 
 
+def _coerce_args(args) -> dict:
+    """
+    Qwen's chat template occasionally serialises `arguments` as a JSON
+    string (e.g. '{"query": "foo"}') rather than a dict.  If the tool
+    router receives a string it crashes with:
+        'str' object has no attribute 'get'
+    This helper always returns a plain dict.
+    """
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
 def parse_tool_call(text):
 
     for index, pattern in enumerate(TOOL_PATTERNS):
@@ -311,7 +380,7 @@ def parse_tool_call(text):
                 or data.get("function")
             )
 
-            args = (
+            args = _coerce_args(
                 data.get("arguments")
                 or data.get("args")
                 or {}
@@ -341,7 +410,7 @@ def parse_tool_call(text):
                 or data.get("function")
             )
 
-            args = (
+            args = _coerce_args(
                 data.get("arguments")
                 or data.get("args")
                 or {}
@@ -503,9 +572,9 @@ async def run_turn_local(
             )
 
             # ── Proper Qwen tool-call history format ───────────────────────────
-            # Store the assistant turn with a structured tool_calls list so
-            # the model recognises it called this tool already. Storing raw
-            # text causes the model to forget and call the same tool again.
+            # Set tool_call_id and record the assistant tool-call turn before
+            # branching. Both the action-tool early-break path and the
+            # data-tool continuation path need this in messages[].
             tool_call_id = f"call_{iteration}"
 
             messages.append({
@@ -521,15 +590,78 @@ async def run_turn_local(
                 }],
             })
 
+            # ── Action tool: synthesize immediately after first call ──────────────
+            # Action tools (open_tab, navigate, click, etc.) perform a
+            # side-effect and return minimal confirmation. The small model
+            # tends to call them again to "verify". Instead we break here
+            # with an action-done synthesis nudge so the answer is clean.
+            if tool_name in ACTION_TOOLS:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "name": tool_name,
+                    "content": json.dumps(
+                        tool_result if isinstance(tool_result, (dict, list))
+                        else {"result": tool_result},
+                        ensure_ascii=False,
+                    ),
+                })
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "The action completed successfully. "
+                        "Confirm to the user in one short sentence that it is done."
+                    ),
+                })
+                action_output = await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: generate(messages, tools)
+                )
+                await ws.send(json.dumps({
+                    "type": "text_chunk",
+                    "id": turn_id,
+                    "content": strip_thinking(action_output),
+                }))
+                break
+
+            # ── Truncate heavy tool results before they enter the context ───────
+            # web_fetch / web_search can return 50K+ chars. Keeping them full
+            # makes the next generate() call allocate a huge KV cache → OOM.
+            # For JSON list results, trim at item boundaries so the model
+            # receives valid JSON, not a half-cut array.
+            raw_result = (
+                tool_result if isinstance(tool_result, (dict, list))
+                else {"result": tool_result}
+            )
+            tool_result_str = json.dumps(raw_result, ensure_ascii=False)
+
+            if len(tool_result_str) > MAX_TOOL_RESULT_CHARS:
+                if isinstance(raw_result, list) and len(raw_result) > 1:
+                    # Trim list at item boundary so JSON stays valid
+                    trimmed = list(raw_result)
+                    while len(json.dumps(trimmed, ensure_ascii=False)) > MAX_TOOL_RESULT_CHARS and len(trimmed) > 1:
+                        trimmed.pop()
+                    omitted = len(raw_result) - len(trimmed)
+                    trimmed.append({"_note": f"... and {omitted} more items omitted"})
+                    tool_result_str = json.dumps(trimmed, ensure_ascii=False)
+                    logger.warning(
+                        "[Turn %s] Tool result from '%s' trimmed to %d/%d items",
+                        turn_id[:8], tool_name, len(trimmed) - 1, len(raw_result),
+                    )
+                else:
+                    tool_result_str = tool_result_str[:MAX_TOOL_RESULT_CHARS] + '… [truncated]"}'
+                    logger.warning(
+                        "[Turn %s] Tool result from '%s' truncated (%d → %d chars)",
+                        turn_id[:8], tool_name,
+                        len(json.dumps(raw_result, ensure_ascii=False)),
+                        MAX_TOOL_RESULT_CHARS,
+                    )
+
             messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call_id,
                 "name": tool_name,
-                "content": json.dumps(
-                    tool_result if isinstance(tool_result, (dict, list))
-                    else {"result": tool_result},
-                    ensure_ascii=False,
-                ),
+                "content": tool_result_str,
             })
             # ──────────────────────────────────────────────────────────────────
 
