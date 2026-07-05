@@ -1,29 +1,43 @@
-# ── Cell 4: Open-Source Brain (Qwen / DeepSeek on Colab GPU) ─────────────────
-# Use this INSTEAD of Cell 3 if you want a local model instead of Gemini.
-# Requires a GPU runtime in Colab (Runtime → Change runtime type → T4 GPU)
+# ──────────────────────────────────────────────────────────────────────────────
+# Cell 4 : SmolLM3 Tool Calling Brain
+# ──────────────────────────────────────────────────────────────────────────────
+# pip install -q sentence-transformers
 
-# ── Install (run once) ────────────────────────────────────────────────────────
-# !pip install -q transformers accelerate bitsandbytes websockets nest_asyncio
+import asyncio
+import gc
+import json
+import logging
+import re
 
-import asyncio, json, logging, os
 import nest_asyncio
-nest_asyncio.apply()
+import numpy as np
+import torch
 import websockets
+from sentence_transformers import SentenceTransformer
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+from transformers import (
+    AutoTokenizer,
+    AutoModelForCausalLM,
+    BitsAndBytesConfig,
+)
+
+nest_asyncio.apply()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+
 logger = logging.getLogger("colab_brain_local")
 
-# ── Config (same as Cell 2) ───────────────────────────────────────────────────
-# LOCAL_WS_URL and COLAB_SECRET must already be set from Cell 2
+MAX_TOOL_ITERATIONS = 6
 
-# Pick your model — these all run free on a Colab T4 GPU:
-#   "Qwen/Qwen2.5-7B-Instruct"      ← good balance of speed + quality
-#   "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"  ← strong reasoning
-#   "mistralai/Mistral-7B-Instruct-v0.3"
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
-import torch
 
-MODEL_ID = "HuggingFaceTB/SmolLM3-3B"
+# ──────────────────────────────────────────────────────────────────────────────
+# MODEL
+# ──────────────────────────────────────────────────────────────────────────────
+
+MODEL_ID = "Qwen/Qwen2.5-Coder-3B-Instruct"
 
 bnb_config = BitsAndBytesConfig(
     load_in_4bit=True,
@@ -43,29 +57,129 @@ model = AutoModelForCausalLM.from_pretrained(
 
 print("Model loaded ✅")
 
-# ── Tool-aware generation ─────────────────────────────────────────────────────
-# Qwen2.5 supports native function-calling via its chat template.
-# We format tools and messages using the tokenizer's apply_chat_template.
 
-def _build_tools_for_qwen(tool_schemas: list[dict]) -> list[dict]:
-    """Convert Friday tool schemas → Qwen function-call format."""
+# ──────────────────────────────────────────────────────────────────────────────
+# SYSTEM PROMPT
+# ──────────────────────────────────────────────────────────────────────────────
+
+SYSTEM_PROMPT = """
+You are Friday, a helpful AI assistant.
+
+You have access to tools.
+
+Read every tool description carefully.
+
+Use whichever tool best satisfies the user's request.
+
+Prefer using a tool instead of guessing whenever a tool can provide the answer.
+
+Think step by step.
+
+When using a tool you MUST respond ONLY with:
+
+<tool_call>
+{
+  "name":"tool_name",
+  "arguments":{
+    ...
+  }
+}
+</tool_call>
+
+Do not include any other text.
+
+If no tool is needed, answer normally.
+""".strip()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# TOOL CONVERSION
+# ──────────────────────────────────────────────────────────────────────────────
+
+def build_tools(tool_schemas):
+
     tools = []
-    for t in tool_schemas:
-        schema = t.get("input_schema", {})
+
+    for tool in tool_schemas:
+
         tools.append({
             "type": "function",
             "function": {
-                "name": t["name"],
-                "description": t["description"],
-                "parameters": schema,
+                "name": tool["name"],
+                "description": tool.get("description", ""),
+                "parameters": tool.get("input_schema", {}),
             }
         })
+
     return tools
 
 
-def _generate(messages, tools):
+# ──────────────────────────────────────────────────────────────────────────────
+# TOOL EMBEDDER  (CPU-only, no GPU memory used)
+# ──────────────────────────────────────────────────────────────────────────────
 
-    text = tokenizer.apply_chat_template(
+class ToolEmbedder:
+    """
+    Embeds all tool descriptions once at startup using a tiny CPU model
+    (all-MiniLM-L6-v2, 22 MB).  Per query, returns the top-K most relevant
+    tools by cosine similarity so the LLM only sees a small, focused list.
+    """
+
+    EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
+    def __init__(self, tool_schemas, k: int = 5):
+
+        self.k = k
+        self.tools = build_tools(tool_schemas)
+
+        print(f"Loading embedding model ({self.EMBED_MODEL}) on CPU...")
+        self._embedder = SentenceTransformer(self.EMBED_MODEL, device="cpu")
+
+        # One text per tool: "name: description"
+        texts = [
+            f"{t['function']['name']}: {t['function']['description']}"
+            for t in self.tools
+        ]
+
+        # Shape: (num_tools, embedding_dim) — stays on CPU RAM, not GPU
+        self._tool_embeddings = self._embedder.encode(
+            texts,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+
+        print(f"Embedded {len(self.tools)} tools ✅")
+
+    def top_k(self, query: str) -> list:
+        """Return the top-k tools most semantically similar to the query."""
+
+        q_emb = self._embedder.encode(
+            [query],
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+
+        # Cosine similarity (embeddings are L2-normalised so dot == cosine)
+        scores = (self._tool_embeddings @ q_emb.T).squeeze()
+        indices = np.argsort(scores)[::-1][: self.k]
+
+        selected = [self.tools[i] for i in indices]
+
+        logger.info(
+            "[ToolEmbedder] Selected tools for query: %s",
+            [t["function"]["name"] for t in selected],
+        )
+
+        return selected
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# GENERATION
+# ──────────────────────────────────────────────────────────────────────────────
+
+def generate(messages, tools):
+
+    prompt = tokenizer.apply_chat_template(
         messages,
         tools=tools,
         tokenize=False,
@@ -73,167 +187,436 @@ def _generate(messages, tools):
     )
 
     inputs = tokenizer(
-        text,
-        return_tensors="pt"
+        prompt,
+        return_tensors="pt",
     ).to(model.device)
 
     output = model.generate(
         **inputs,
-        max_new_tokens=512,
-        temperature=0.0,
+        max_new_tokens=1024,
         do_sample=False,
         pad_token_id=tokenizer.eos_token_id,
     )
 
-    generated = output[0][inputs.input_ids.shape[1]:]
+    # .clone() breaks the view so the full `output` tensor (KV cache + all
+    # token buffers) can be freed immediately rather than lingering until the
+    # next call — which is what causes GPU to fill up on the 2nd query.
+    generated = output[0][inputs.input_ids.shape[1]:].clone()
+
+    del output, inputs
+    torch.cuda.empty_cache()
+    gc.collect()
 
     return tokenizer.decode(
         generated,
-        skip_special_tokens=True
+        skip_special_tokens=False,
     )
 
-def _parse_tool_call(output: str) -> tuple[str, dict] | None:
-    """
-    Try to extract a tool call from the model output.
-    Qwen emits tool calls as JSON inside <tool_call>...</tool_call> tags.
-    Returns (name, args) or None if no tool call found.
-    """
-    import re
-    match = re.search(r"<tool_call>(.*?)</tool_call>", output, re.DOTALL)
-    if not match:
+
+# ──────────────────────────────────────────────────────────────────────────────
+# HELPERS
+# ──────────────────────────────────────────────────────────────────────────────
+
+def strip_thinking(text):
+
+    return re.sub(
+        r"<think>.*?</think>",
+        "",
+        text,
+        flags=re.DOTALL,
+    ).strip()
+
+
+def extract_balanced_json(text):
+
+    start = text.find("{")
+
+    if start == -1:
         return None
-    try:
-        data = json.loads(match.group(1))
-        return data.get("name"), data.get("arguments", {})
-    except Exception:
-        return None
+
+    depth = 0
+    in_string = False
+    escape = False
+
+    for i in range(start, len(text)):
+
+        c = text[i]
+
+        if escape:
+            escape = False
+            continue
+
+        if c == "\\":
+            escape = True
+            continue
+
+        if c == '"':
+            in_string = not in_string
+            continue
+
+        if in_string:
+            continue
+
+        if c == "{":
+            depth += 1
+
+        elif c == "}":
+            depth -= 1
+
+            if depth == 0:
+                return text[start:i + 1]
+
+    return None
 
 
-SYSTEM_PROMPT = (
-    "You are Friday, a helpful desktop AI assistant on the user's Linux machine. "
-    "Use tools proactively. For system tasks use the terminal tools. "
-    "For URLs use web_fetch. Never refuse if you have a capable tool."
-)
+# ──────────────────────────────────────────────────────────────────────────────
+# TOOL PARSER
+# ──────────────────────────────────────────────────────────────────────────────
+
+TOOL_PATTERNS = [
+    r"<tool_call>(.*?)</tool_call>",
+    r"<tool>(.*?)</tool>",
+    r"```json\s*(.*?)\s*```",
+]
 
 
-_router = None
+def parse_tool_call(text):
 
-def _get_router():
-    global _router
-    if _router is None and os.path.exists("router.pt"):
-        try:
-            from router_classifier import RouterClassifier
-            _router = RouterClassifier.load("router.pt")
-            logger.info("Loaded RouterClassifier from router.pt")
-        except Exception as e:
-            logger.warning("Failed to load RouterClassifier: %s", e)
-    return _router
+    for index, pattern in enumerate(TOOL_PATTERNS):
 
+        match = re.search(
+            pattern,
+            text,
+            flags=re.DOTALL,
+        )
 
-async def run_turn_local(ws, turn_id: str, message: str, history: list[dict], tools: list[dict]) -> None:
-    """Run one agent turn using the local Qwen model."""
-    # Build message history
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for h in history:
-        messages.append({"role": h.get("role", "user"), "content": h.get("content", "")})
-    messages.append({"role": "user", "content": message})
+        if not match:
+            continue
 
-    # Apply RouterClassifier if available
-    filtered_tools = tools
-    router = _get_router()
-    if router is not None:
-        try:
-            predicted = router.predict(message)
-            if predicted:
-                temp_filtered = [t for t in tools if t["function"]["name"] in predicted]
-                if temp_filtered:
-                    filtered_tools = temp_filtered
-                    logger.info("RouterClassifier predicted tools: %s. Filtered from %d to %d tools.", predicted, len(tools), len(filtered_tools))
-                else:
-                    logger.info("RouterClassifier predicted tools %s, but none matched available tool schemas. Using all tools.", predicted)
-            else:
-                logger.info("RouterClassifier predicted no tools. Using all tools as fallback.")
-        except Exception as e:
-            logger.warning("Error running RouterClassifier prediction: %s", e)
-
-    try:
-        # Agentic loop — keep going until no more tool calls
-        while True:
-            output = await asyncio.get_event_loop().run_in_executor(
-                None, lambda: _generate(messages, filtered_tools)
+        if index > 0:
+            logger.warning(
+                "Tool call matched via fallback pattern #%d",
+                index,
             )
-            logger.info("[Turn %s] Model output: %s…", turn_id[:8], output[:120])
 
-            parsed = _parse_tool_call(output)
-            if parsed:
-                name, args = parsed
-                logger.info("[Turn %s] Tool call: %s(%s)", turn_id[:8], name, args)
+        payload = match.group(1).strip()
 
-                # Log the confirmed tool call for future training
-                try:
-                    from router_classifier import ToolCallLogger
-                    ToolCallLogger("tool_calls.jsonl").log(message, [name])
-                    logger.info("[Turn %s] Logged tool call: %s to tool_calls.jsonl", turn_id[:8], name)
-                except Exception as e:
-                    logger.warning("Failed to log tool call: %s", e)
+        try:
 
-                # Send tool_call to local machine
+            data = json.loads(payload)
+
+            name = (
+                data.get("name")
+                or data.get("tool")
+                or data.get("function")
+            )
+
+            args = (
+                data.get("arguments")
+                or data.get("args")
+                or {}
+            )
+
+            if name:
+                return name, args
+
+        except Exception:
+            pass
+
+    payload = extract_balanced_json(text)
+
+    if payload:
+
+        logger.warning(
+            "Tool call matched via balanced JSON fallback"
+        )
+
+        try:
+
+            data = json.loads(payload)
+
+            name = (
+                data.get("name")
+                or data.get("tool")
+                or data.get("function")
+            )
+
+            args = (
+                data.get("arguments")
+                or data.get("args")
+                or {}
+            )
+
+            if name:
+                return name, args
+
+        except Exception:
+            pass
+
+    return None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# AGENT LOOP
+# ──────────────────────────────────────────────────────────────────────────────
+
+async def run_turn_local(
+    ws,
+    turn_id,
+    user_message,
+    history,
+    tool_embedder,
+):
+    # Retrieve only the top-K relevant tools for this specific query.
+    # Passing all 42 tools to a 3B model causes it to pick wrong tools
+    # and use fallback output formats.
+    tools = tool_embedder.top_k(user_message)
+
+    messages = [{
+        "role": "system",
+        "content": SYSTEM_PROMPT,
+    }]
+
+    for item in history:
+
+        messages.append({
+            "role": item.get("role", "user"),
+            "content": item.get("content", ""),
+        })
+
+    messages.append({
+        "role": "user",
+        "content": user_message,
+    })
+
+    # Track last call for dedup
+    last_call_signature = None
+
+    try:
+
+        for iteration in range(MAX_TOOL_ITERATIONS):
+
+            # On the last iteration, inject a nudge so the model synthesizes
+            # rather than calling another tool.
+            if iteration == MAX_TOOL_ITERATIONS - 1:
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "You now have all the information you need. "
+                        "Please provide a clear, direct answer to the user's question "
+                        "based on the tool results above. Do NOT call any more tools."
+                    ),
+                })
+
+            output = await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: generate(messages, tools)
+            )
+
+            logger.info(
+                "[Turn %s] Iteration %d",
+                turn_id[:8],
+                iteration + 1,
+            )
+
+            logger.info(
+                "[Turn %s] Output: %s",
+                turn_id[:8],
+                output[:400],
+            )
+
+            tool_call = parse_tool_call(output)
+
+            if tool_call is None:
+
+                cleaned = strip_thinking(output)
+
                 await ws.send(json.dumps({
-                    "type": "tool_call", "id": turn_id,
-                    "name": name, "args": args,
+                    "type": "text_chunk",
+                    "id": turn_id,
+                    "content": cleaned,
                 }))
 
-                # Wait for result
-                result_msg = json.loads(await ws.recv())
-                result_str = result_msg.get("result", "")
-                logger.info("[Turn %s] Tool result: %s…", turn_id[:8], result_str[:120])
+                break
 
-                # Feed result back into context and loop again
-                messages.append({"role": "assistant", "content": output})
+            tool_name, tool_args = tool_call
+
+            # ── Deduplication guard ────────────────────────────────────────────
+            call_signature = json.dumps(
+                {"name": tool_name, "args": tool_args},
+                sort_keys=True,
+            )
+
+            if call_signature == last_call_signature:
+                logger.warning(
+                    "[Turn %s] Duplicate tool call detected (%s), forcing synthesis",
+                    turn_id[:8],
+                    tool_name,
+                )
+                # Force the model to answer with what it already has
                 messages.append({
-                    "role": "tool",
-                    "name": name,
-                    "content": result_str,
+                    "role": "user",
+                    "content": (
+                        "You already called that tool. "
+                        "Use the results you already have to answer the user."
+                    ),
                 })
-            else:
-                # No tool call — this is the final text response
+                output = await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: generate(messages, tools)
+                )
+                cleaned = strip_thinking(output)
                 await ws.send(json.dumps({
-                    "type": "text_chunk", "id": turn_id, "content": output
+                    "type": "text_chunk",
+                    "id": turn_id,
+                    "content": cleaned,
                 }))
                 break
 
+            last_call_signature = call_signature
+            # ──────────────────────────────────────────────────────────────────
+
+            logger.info(
+                "[Turn %s] Tool %s %s",
+                turn_id[:8],
+                tool_name,
+                tool_args,
+            )
+
+            await ws.send(json.dumps({
+                "type": "tool_call",
+                "id": turn_id,
+                "name": tool_name,
+                "args": tool_args,
+            }))
+
+            tool_result_msg = json.loads(
+                await ws.recv()
+            )
+
+            tool_result = tool_result_msg.get("result", "")
+
+            logger.info(
+                "[Turn %s] Tool returned %s",
+                turn_id[:8],
+                type(tool_result).__name__,
+            )
+
+            # ── Proper Qwen tool-call history format ───────────────────────────
+            # Store the assistant turn with a structured tool_calls list so
+            # the model recognises it called this tool already. Storing raw
+            # text causes the model to forget and call the same tool again.
+            tool_call_id = f"call_{iteration}"
+
+            messages.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": tool_call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_name,
+                        "arguments": json.dumps(tool_args),
+                    },
+                }],
+            })
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "name": tool_name,
+                "content": json.dumps(
+                    tool_result if isinstance(tool_result, (dict, list))
+                    else {"result": tool_result},
+                    ensure_ascii=False,
+                ),
+            })
+            # ──────────────────────────────────────────────────────────────────
+
+        else:
+
+            logger.warning(
+                "[Turn %s] Maximum tool iterations reached",
+                turn_id[:8],
+            )
+
+            await ws.send(json.dumps({
+                "type": "error",
+                "id": turn_id,
+                "content": "Maximum tool iterations reached.",
+            }))
+
     except Exception as exc:
-        logger.exception("[Turn %s] Error: %s", turn_id[:8], exc)
-        await ws.send(json.dumps({"type": "error", "id": turn_id, "content": str(exc)}))
+
+        logger.exception(exc)
+
+        await ws.send(json.dumps({
+            "type": "error",
+            "id": turn_id,
+            "content": str(exc),
+        }))
+
     finally:
-        await ws.send(json.dumps({"type": "done", "id": turn_id}))
+
+        await ws.send(json.dumps({
+            "type": "done",
+            "id": turn_id,
+        }))
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# MAIN LOOP
+# ──────────────────────────────────────────────────────────────────────────────
 
 async def brain_loop_local():
+
     url = f"{LOCAL_WS_URL}?secret={COLAB_SECRET}"
-    print(f"\n🧠 Connecting to Friday at {LOCAL_WS_URL} …")
 
-    async with websockets.connect(url, ping_interval=30, ping_timeout=10) as ws:
-        print("✅ Connected! Waiting for tool schemas …")
+    print(f"Connecting to {LOCAL_WS_URL}")
 
-        schemas_msg = json.loads(await ws.recv())
-        tool_schemas = schemas_msg["tools"]
-        qwen_tools = _build_tools_for_qwen(tool_schemas)
-        print(f"📦 {len(qwen_tools)} tools received. Brain is live 🟢\n")
+    async with websockets.connect(
+        url,
+        ping_interval=30,
+        ping_timeout=10,
+    ) as ws:
+
+        print("Connected")
+
+        schema_message = json.loads(
+            await ws.recv()
+        )
+
+        tool_schemas = schema_message["tools"]
+
+        print(f"Received {len(tool_schemas)} tools")
+
+        # Build the embedding index (CPU-only, ~0.5 s)
+        tool_embedder = ToolEmbedder(tool_schemas, k=5)
 
         async for raw in ws:
-            msg = json.loads(raw)
-            if msg.get("type") == "user_message":
-                await run_turn_local(
-                    ws, msg["id"], msg["message"], msg.get("history", []), qwen_tools
-                )
+
+            message = json.loads(raw)
+
+            if message.get("type") != "user_message":
+                continue
+
+            await run_turn_local(
+                ws=ws,
+                turn_id=message["id"],
+                user_message=message["message"],
+                history=message.get("history", []),
+                tool_embedder=tool_embedder,
+            )
 
 
-# ── Run ───────────────────────────────────────────────────────────────────────
-print(f"Starting local brain with {MODEL_ID} …")
+# ──────────────────────────────────────────────────────────────────────────────
+# START
+# ──────────────────────────────────────────────────────────────────────────────
+
+print(f"Starting {MODEL_ID}")
+
 try:
     await brain_loop_local()
-except KeyboardInterrupt:
-    print("\n⛔ Brain stopped.")
 
+except KeyboardInterrupt:
+    print("Stopped")
